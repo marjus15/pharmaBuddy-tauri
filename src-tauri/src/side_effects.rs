@@ -2,6 +2,7 @@ use crate::catalog_cache;
 use crate::env_config::{self, AppProfile};
 use crate::farmako_spc;
 use crate::galinos;
+use crate::gs1;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -18,13 +19,19 @@ pub async fn fetch_side_effects(
     product_name: Option<&str>,
     name_only: bool,
 ) -> SideEffectsDto {
+    let parsed = gs1::parse_scan(barcode);
+    let normalized = if !name_only && parsed.recognized {
+        parsed.lookup_code
+    } else {
+        barcode.to_string()
+    };
     match env_config::current_profile() {
-        AppProfile::Test => test_side_effects(barcode),
+        AppProfile::Test => test_side_effects(&normalized),
         AppProfile::Prod => {
             if !galinos_lookup_enabled() {
                 return empty_side_effects();
             }
-            prod_side_effects(barcode, product_name, name_only).await
+            prod_side_effects(&normalized, product_name, name_only).await
         }
     }
 }

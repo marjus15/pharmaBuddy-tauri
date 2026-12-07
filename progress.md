@@ -1,5 +1,14 @@
 # Progress
 
+## 2026-12-07 — Scanned medicines resolve on Galinos (KLH5)
+
+- A Zebra DS22xx wedge scan was reaching Galinos as either the raw GS1 element string or a GTIN-14 with a leading zero. Galinos indexes the EAN-13 and the Greek 13-digit `280…` barcode. It does not index the raw element string or `0800…` / `0521…`.
+- `src-tauri/src/gs1.rs` parses a separator-less element string, including an AIM prefix (`]d2`, `]E0`) and the `D2` / `E0` the Windows hook leaves after it drops `]`. Lookup uses the EAN-13. Lot, expiry (`YYYY-MM-DD`), and serial are kept.
+- The same parse runs in `src/widget-logic.mjs` before the Greek-layout map, so a serial such as `WEFF0BP6FA1` is not rewritten. The expanded card shows `Λήξη · Παρτίδα · SN` when those fields are present.
+- A barcode-shaped Enter in the manual-name field is a scan, not a typed name. That is what was producing `[SideEffects] no SPC excerpt for manual-entry` after a miss.
+- Galinos search does accept a barcode in `?q=`. The package URL `/web/drugs/main/packages/{code}` resolves `2802068202024` directly and 404s for the international GTIN. The 9-digit EOF fragment is not a working search key, so `280…` codes are not stripped before Galinos.
+- Version stays `0.3.0`. No release, tag, or deploy.
+
 ## 2026-11-06 — Prepare production release 0.3.0
 
 - Release branch fast-forwards `master` (`0e639fa`, v0.2.0) to current `uat` (`be5bebf`, PRs #7–#18). Nothing is merged to `master`, and no release tag is created.

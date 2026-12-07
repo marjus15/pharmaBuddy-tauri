@@ -7,6 +7,7 @@ mod env_config;
 mod eprescription;
 mod farmako_spc;
 mod galinos;
+mod gs1;
 mod pharmacy_config;
 mod problem_report;
 mod recommendation;

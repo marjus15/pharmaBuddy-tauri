@@ -1344,6 +1344,200 @@ export function cardMetaLine({ formLabel = "", clock = "", index = 0, count = 0 
   return parts.join(" · ");
 }
 
+/**
+ * Keyboard-wedge scan. Mirrors `src-tauri/src/gs1.rs`.
+ * Galinos looks up the Greek `280…` barcode and the EAN-13 (GTIN-14 without a leading 0).
+ * The raw element string and the 14-digit form are not catalog keys.
+ */
+export function interpretScan(raw) {
+  const compact = prepareScan(raw);
+  if (!compact) return emptyScan();
+  const gs1 = parseGs1Element(compact);
+  if (gs1) return gs1;
+  if (/^\d{8,14}$/.test(compact)) return numericScan(compact);
+  return emptyScan(compact);
+}
+
+/**
+ * Parse the wedge text. A Greek-layout map is applied only when the text is
+ * not already a GS1 element string, so a serial such as WEFF is left intact.
+ */
+export function normalizeScanInput(rawValue, greekMap = null) {
+  const direct = interpretScan(rawValue);
+  if (direct.ok) return direct;
+  if (greekMap && /\p{L}/u.test(String(rawValue ?? ""))) {
+    const mapped = Array.from(String(rawValue ?? ""))
+      .map((char) => greekMap[char] ?? char)
+      .join("");
+    if (mapped !== String(rawValue ?? "")) {
+      const retry = interpretScan(mapped);
+      if (retry.ok) return retry;
+    }
+  }
+  return direct;
+}
+
+export function traceabilityLine({ expiry = "", lot = "", serial = "" } = {}) {
+  const parts = [];
+  const shown = formatExpiryEl(expiry);
+  if (shown) parts.push(`Λήξη ${shown}`);
+  const batch = String(lot || "").trim();
+  if (batch) parts.push(`Παρτίδα ${batch}`);
+  const sn = String(serial || "").trim();
+  if (sn) parts.push(`SN ${sn}`);
+  return parts.join(" · ");
+}
+
+function emptyScan(compact = "") {
+  return {
+    ok: false,
+    barcode: "",
+    submit: compact,
+    gtin14: "",
+    serial: "",
+    expiry: "",
+    lot: "",
+    nationalEof: false,
+  };
+}
+
+function scanHit({ barcode, submit, gtin14 = "", serial = "", expiry = "", lot = "", nationalEof = false }) {
+  return {
+    ok: true,
+    barcode,
+    submit,
+    gtin14,
+    serial,
+    expiry,
+    lot,
+    nationalEof,
+  };
+}
+
+function prepareScan(raw) {
+  const cleaned = String(raw ?? "")
+    .normalize("NFKC")
+    .replace(/[\u0000-\u001f\u007f\s()]/g, "");
+  return stripAimPrefix(cleaned);
+}
+
+function stripAimPrefix(value) {
+  if (/^\][A-Za-z]\d/.test(value)) return stripAimPrefix(value.slice(3));
+  if (value.length >= 4 && value.slice(2).startsWith("01") && /^(?:d2|c1|q3)$/i.test(value.slice(0, 2))) {
+    return value.slice(2);
+  }
+  if (/^e0/i.test(value)) {
+    const rest = value.slice(2);
+    if (/^\d{8,14}$/.test(rest)) return rest;
+  }
+  return value;
+}
+
+function numericScan(code) {
+  const normalized = normalizeGtin(code);
+  if (!normalized.barcode) return emptyScan(code);
+  return scanHit({ ...normalized, submit: code });
+}
+
+function parseGs1Element(compact) {
+  if (compact.length < 16 || !compact.startsWith("01") || !/^[\x00-\x7f]*$/.test(compact)) return null;
+  const gtin14 = compact.slice(2, 16);
+  if (!/^\d{14}$/.test(gtin14)) return null;
+  const tail = parseTail(compact.slice(16));
+  const normalized = normalizeGtin(gtin14);
+  if (!normalized.barcode) return null;
+  return scanHit({
+    ...normalized,
+    submit: compact,
+    gtin14,
+    serial: tail.serial,
+    expiry: tail.expiry,
+    lot: tail.lot,
+  });
+}
+
+function normalizeGtin(code) {
+  if (code.length === 14 && code.startsWith("0")) {
+    const barcode = code.slice(1);
+    return { barcode, gtin14: code, nationalEof: barcode.startsWith("280") };
+  }
+  if (code.length === 13 && code.startsWith("280")) {
+    return { barcode: code, gtin14: "", nationalEof: true };
+  }
+  if (code.length === 14) return { barcode: code, gtin14: code, nationalEof: false };
+  return { barcode: code, gtin14: "", nationalEof: false };
+}
+
+function parseTail(tail) {
+  if (!tail) return { serial: "", expiry: "", lot: "" };
+  const forward = findExpiryThenLot(tail);
+  if (forward) return forward;
+  const reverse = findLotThenExpiry(tail);
+  if (reverse) return reverse;
+  return { serial: stripLeadingAi21(tail), expiry: "", lot: "" };
+}
+
+function findExpiryThenLot(tail) {
+  for (let index = 0; index + 10 <= tail.length; index += 1) {
+    if (tail.slice(index, index + 2) !== "17") continue;
+    const expiry = expiryIso(tail.slice(index + 2, index + 8));
+    if (!expiry || tail.slice(index + 8, index + 10) !== "10") continue;
+    return {
+      serial: stripLeadingAi21(tail.slice(0, index)),
+      expiry,
+      lot: tail.slice(index + 10),
+    };
+  }
+  return null;
+}
+
+function findLotThenExpiry(tail) {
+  if (tail.length < 8) return null;
+  const split = tail.length - 8;
+  if (tail.slice(split, split + 2) !== "17") return null;
+  const expiry = expiryIso(tail.slice(split + 2));
+  if (!expiry) return null;
+  const head = tail.slice(0, split);
+  const lotAt = head.lastIndexOf("10");
+  if (lotAt !== -1) {
+    const lot = head.slice(lotAt + 2);
+    if (lot) {
+      return { serial: stripLeadingAi21(head.slice(0, lotAt)), expiry, lot };
+    }
+  }
+  return { serial: stripLeadingAi21(head), expiry, lot: "" };
+}
+
+function stripLeadingAi21(value) {
+  return value.startsWith("21") ? value.slice(2) : value;
+}
+
+function expiryIso(yymmdd) {
+  if (!/^\d{6}$/.test(yymmdd)) return "";
+  const year = 2000 + Number(yymmdd.slice(0, 2));
+  const month = Number(yymmdd.slice(2, 4));
+  const day = Number(yymmdd.slice(4, 6));
+  if (month < 1 || month > 12 || day < 1) return "";
+  const max = daysInMonth(year, month);
+  if (day > max) return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function daysInMonth(year, month) {
+  if (month === 2) return isLeap(year) ? 29 : 28;
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+function isLeap(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function formatExpiryEl(iso) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || "").trim());
+  if (!match) return "";
+  return `${match[3]}/${match[2]}/${match[1]}`;
+}
+
 export function buildLatestJson({ version, signature, url, notes, pubDate }) {
   return {
     version,

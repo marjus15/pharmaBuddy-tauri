@@ -5,6 +5,7 @@ use crate::commercial_registry;
 use crate::env_config::{self, AppProfile};
 use crate::eprescription;
 use crate::galinos;
+use crate::gs1;
 use crate::pharmacy_config;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,18 @@ pub struct LookupResult {
     /// Public SPC excerpt (Ανεπιθύμητες ενέργειες), when the catalog already has it.
     #[serde(default)]
     pub side_effects: Option<String>,
+    /// GS1 batch / lot from the DataMatrix, when the scan carried one.
+    #[serde(default)]
+    pub lot: Option<String>,
+    /// GS1 expiry as `YYYY-MM-DD`.
+    #[serde(default)]
+    pub expiry: Option<String>,
+    /// GS1 serial (AI 21).
+    #[serde(default)]
+    pub serial: Option<String>,
+    /// Barcode the lookup actually used (EAN-13 or Greek `280…` code).
+    #[serde(default)]
+    pub normalized_barcode: Option<String>,
 }
 
 pub const CATALOG_NOT_FOUND_MESSAGE: &str =
@@ -65,6 +78,19 @@ fn lookup_miss(miss_reason: impl Into<String>) -> LookupResult {
         source: None,
         miss_reason: Some(miss_reason.into()),
         side_effects: None,
+        lot: None,
+        expiry: None,
+        serial: None,
+        normalized_barcode: None,
+    }
+}
+
+fn stamp_scan(result: &mut LookupResult, scan: &gs1::ParsedScan) {
+    if scan.recognized {
+        result.normalized_barcode = Some(scan.lookup_code.clone());
+        result.lot = scan.lot.clone();
+        result.expiry = scan.expiry.clone();
+        result.serial = scan.serial.clone();
     }
 }
 
@@ -87,13 +113,29 @@ fn barcode_format_hint(barcode: &str) -> String {
 }
 
 pub async fn lookup_barcode(barcode: &str) -> LookupResult {
+    let scan = gs1::parse_scan(barcode);
     let profile = env_config::current_profile();
-    env_config::app_log(&format!("[Lookup] Barcode {barcode} (profile: {:?})", profile));
+    env_config::app_log(&format!(
+        "[Lookup] raw={barcode} normalized={} recognized={} gtin={} lot={:?} exp={:?} sn={:?} (profile: {:?})",
+        if scan.recognized { scan.lookup_code.as_str() } else { "-" },
+        scan.recognized,
+        scan.gtin14.as_deref().unwrap_or("-"),
+        scan.lot,
+        scan.expiry,
+        scan.serial,
+        profile
+    ));
 
-    match profile {
-        AppProfile::Test => lookup_barcode_test(barcode),
-        AppProfile::Prod => lookup_barcode_prod(barcode).await,
+    if !scan.recognized {
+        return lookup_miss("Μη έγκυρη μορφή barcode.");
     }
+
+    let mut result = match profile {
+        AppProfile::Test => lookup_barcode_test(&scan.lookup_code),
+        AppProfile::Prod => lookup_barcode_prod(&scan.lookup_code).await,
+    };
+    stamp_scan(&mut result, &scan);
+    result
 }
 
 fn lookup_barcode_test(barcode: &str) -> LookupResult {
@@ -111,9 +153,17 @@ fn lookup_barcode_test(barcode: &str) -> LookupResult {
             side_effects: Some(
                 "Σπάνια δερματικό εξάνθημα ή ερυθρότητα. Σε υπερβολική δόση υπάρχει κίνδυνος ηπατικής βλάβης.".into(),
             ),
+            lot: None,
+            expiry: None,
+            serial: None,
+            normalized_barcode: None,
         };
     }
-    let suffix = if barcode.len() >= 4 { &barcode[barcode.len() - 4..] } else { barcode };
+    let suffix = if barcode.len() >= 4 {
+        &barcode[barcode.len() - 4..]
+    } else {
+        barcode
+    };
     LookupResult {
         found: true,
         product_name: Some(format!("Δοκιμαστικό Προϊόν #{suffix}")),
@@ -122,6 +172,10 @@ fn lookup_barcode_test(barcode: &str) -> LookupResult {
         source: Some("catalog".into()),
         miss_reason: None,
         side_effects: Some("Ήπια γαστρεντερική δυσφορία σε μικρό ποσοστό ασθενών.".into()),
+        lot: None,
+        expiry: None,
+        serial: None,
+        normalized_barcode: None,
     }
 }
 
@@ -129,7 +183,10 @@ fn lookup_barcode_test(barcode: &str) -> LookupResult {
 /// `GALINOS_LOOKUP_ENABLED=false` (or 0/no/off) to disable it.
 fn galinos_lookup_enabled() -> bool {
     match env_config::get_env("GALINOS_LOOKUP_ENABLED") {
-        Some(v) => !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"),
+        Some(v) => !matches!(
+            v.trim().to_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
         None => true,
     }
 }
@@ -161,6 +218,10 @@ async fn lookup_barcode_prod(barcode: &str) -> LookupResult {
             source: Some("galinos".into()),
             miss_reason: None,
             side_effects: None,
+            lot: None,
+            expiry: None,
+            serial: None,
+            normalized_barcode: None,
         };
     }
 
@@ -174,14 +235,20 @@ async fn lookup_barcode_prod(barcode: &str) -> LookupResult {
                 atc_code: None,
                 source: Some("commercial_registry".into()),
                 miss_reason: None,
-            side_effects: None,
+                side_effects: None,
+                lot: None,
+                expiry: None,
+                serial: None,
+                normalized_barcode: None,
             };
         }
         steps.push("commercial registry: όχι".into());
     }
 
     if galinos_lookup_enabled() {
-        env_config::app_log(&format!("[Lookup] Catalog miss → Galinos fallback for {barcode}"));
+        env_config::app_log(&format!(
+            "[Lookup] Catalog miss → Galinos fallback for {barcode}"
+        ));
         if let Some(name) = galinos::lookup_drug_name(barcode).await {
             catalog_cache::schedule_catalog_cache(barcode.to_string(), name.clone());
             return LookupResult {
@@ -191,7 +258,11 @@ async fn lookup_barcode_prod(barcode: &str) -> LookupResult {
                 atc_code: None,
                 source: Some("galinos".into()),
                 miss_reason: None,
-            side_effects: None,
+                side_effects: None,
+                lot: None,
+                expiry: None,
+                serial: None,
+                normalized_barcode: None,
             };
         }
         steps.push("Galinos: όχι".into());
@@ -213,7 +284,11 @@ async fn lookup_barcode_prod(barcode: &str) -> LookupResult {
                 atc_code: None,
                 source: Some("eprescription".into()),
                 miss_reason: None,
-            side_effects: None,
+                side_effects: None,
+                lot: None,
+                expiry: None,
+                serial: None,
+                normalized_barcode: None,
             };
         }
 
@@ -238,7 +313,11 @@ async fn lookup_barcode_prod(barcode: &str) -> LookupResult {
                 atc_code: None,
                 source: Some("openfoodfacts".into()),
                 miss_reason: None,
-            side_effects: None,
+                side_effects: None,
+                lot: None,
+                expiry: None,
+                serial: None,
+                normalized_barcode: None,
             };
         }
 
@@ -332,6 +411,10 @@ async fn lookup_catalog_prod(barcode: &str) -> LookupResult {
                     .get("side_effects")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                lot: None,
+                expiry: None,
+                serial: None,
+                normalized_barcode: None,
             };
         }
     }
