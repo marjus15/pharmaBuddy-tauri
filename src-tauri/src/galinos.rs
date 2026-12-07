@@ -13,10 +13,32 @@ pub fn build_client() -> Option<reqwest::Client> {
         .ok()
 }
 
-/// Resolves a drug name from Galinos by GTIN (direct package URL → GTIN search).
+/// Codes Galinos can resolve. A raw GS1 element string is not one of them.
+/// The EAN-13 (GTIN-14 without its leading zero) is tried before the 14-digit form:
+/// search hits `8006540718100` and misses `08006540718100`.
+pub fn galinos_barcode_candidates(barcode: &str) -> Vec<String> {
+    let code = barcode.trim();
+    if code.len() < 8 || code.len() > 14 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if code.len() == 14 && code.starts_with('0') {
+        out.push(code[1..].to_string());
+    }
+    if !out.iter().any(|existing| existing == code) {
+        out.push(code.to_string());
+    }
+    out
+}
+
+/// Resolves a drug name from Galinos by barcode (package URL, then the same search box).
 pub async fn lookup_drug_name(barcode: &str) -> Option<String> {
-    let clean_gtin = barcode.trim_start_matches('0').trim();
-    if clean_gtin.is_empty() {
+    let candidates = galinos_barcode_candidates(barcode);
+    if candidates.is_empty() {
+        env_config::app_log(&format!(
+            "[Galinos] skip non-barcode query ({})",
+            barcode.chars().take(48).collect::<String>()
+        ));
         return None;
     }
 
@@ -28,26 +50,49 @@ pub async fn lookup_drug_name(barcode: &str) -> Option<String> {
         }
     };
 
-    let direct_url = format!("https://www.galinos.gr/web/drugs/main/packages/{clean_gtin}");
-    env_config::app_log(&format!("[Galinos] GET {direct_url}"));
-    if let Some(html) = fetch_ok(&client, &direct_url).await {
-        if let Some(name) = parse_package_h1(&html) {
-            env_config::app_log(&format!("[Galinos] direct hit: {name}"));
+    for code in &candidates {
+        if let Some(name) = lookup_barcode_candidate(&client, code).await {
             return Some(name);
         }
     }
 
-    let search_url = format!("https://www.galinos.gr/web/drugs/main/search?q={clean_gtin}");
-    env_config::app_log(&format!("[Galinos] direct miss → search {search_url}"));
-    if let Some(html) = fetch_ok(&client, &search_url).await {
-        if let Some(name) = parse_best_drug_result(&html) {
-            env_config::app_log(&format!("[Galinos] search hit: {name}"));
-            return Some(name);
-        }
-    }
-
-    env_config::app_log(&format!("[Galinos] no result for {clean_gtin}"));
+    env_config::app_log(&format!("[Galinos] no result for {barcode}"));
     None
+}
+
+async fn lookup_barcode_candidate(client: &reqwest::Client, code: &str) -> Option<String> {
+    let direct_url = format!("https://www.galinos.gr/web/drugs/main/packages/{code}");
+    env_config::app_log(&format!("[Galinos] GET {direct_url}"));
+    if let Some(html) = fetch_ok(client, &direct_url).await {
+        if let Some(name) = parse_package_h1(&html) {
+            if usable_package_name(&name) {
+                env_config::app_log(&format!("[Galinos] direct hit: {name}"));
+                return Some(name);
+            }
+        }
+    }
+
+    let search_url = format!("https://www.galinos.gr/web/drugs/main/search?q={code}");
+    env_config::app_log(&format!("[Galinos] direct miss → search {search_url}"));
+    let html = fetch_ok(client, &search_url).await?;
+    let name = parse_best_drug_result(&html)?;
+    if !usable_package_name(&name) {
+        return None;
+    }
+    env_config::app_log(&format!("[Galinos] search hit: {name}"));
+    Some(name)
+}
+
+fn usable_package_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.chars().count() < 3 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    !matches!(
+        lower.as_str(),
+        "αναζήτηση" | "σκευάσματα" | "φαρμακευτικά σκευάσματα" | "γαληνός"
+    )
 }
 
 /// Galinos search-only lookup (used for national EOF cross-referencing).
@@ -116,7 +161,10 @@ pub enum BarcodeHitDecision {
 /// A barcode page may be shown for a typed name only when its title agrees.
 /// A page with no title is still the barcode's own page (scans), but it must not
 /// be stored under a name the pharmacist typed.
-pub fn barcode_hit_for_request(page_name: Option<&str>, requested: Option<&str>) -> BarcodeHitDecision {
+pub fn barcode_hit_for_request(
+    page_name: Option<&str>,
+    requested: Option<&str>,
+) -> BarcodeHitDecision {
     let requested = requested.map(str::trim).filter(|name| !name.is_empty());
     let page = page_name.map(str::trim).filter(|name| !name.is_empty());
     match (page, requested) {
@@ -289,13 +337,24 @@ fn is_numeric_barcode(barcode: &str) -> bool {
     barcode.len() >= 8 && barcode.chars().all(|c| c.is_ascii_digit())
 }
 
-async fn side_effects_from_barcode(client: &reqwest::Client, barcode: &str) -> Option<SideEffectHit> {
-    let clean_gtin = barcode.trim_start_matches('0').trim();
-    if clean_gtin.is_empty() {
+async fn side_effects_from_barcode(
+    client: &reqwest::Client,
+    barcode: &str,
+) -> Option<SideEffectHit> {
+    let candidates = galinos_barcode_candidates(barcode);
+    if candidates.is_empty() {
         return None;
     }
+    for code in &candidates {
+        if let Some(hit) = side_effects_for_code(client, code).await {
+            return Some(hit);
+        }
+    }
+    None
+}
 
-    let direct_url = format!("https://www.galinos.gr/web/drugs/main/packages/{clean_gtin}");
+async fn side_effects_for_code(client: &reqwest::Client, code: &str) -> Option<SideEffectHit> {
+    let direct_url = format!("https://www.galinos.gr/web/drugs/main/packages/{code}");
     env_config::app_log(&format!("[Galinos] side effects GET {direct_url}"));
     if let Some(html) = fetch_ok(client, &direct_url).await {
         if let Some(hit) = side_effects_from_page(client, &html).await {
@@ -303,7 +362,7 @@ async fn side_effects_from_barcode(client: &reqwest::Client, barcode: &str) -> O
         }
     }
 
-    let search_url = format!("https://www.galinos.gr/web/drugs/main/search?q={clean_gtin}");
+    let search_url = format!("https://www.galinos.gr/web/drugs/main/search?q={code}");
     let html = fetch_ok(client, &search_url).await?;
     let href = best_follow_href(&html)?;
     let page = fetch_ok(client, &absolute_galinos(&href)).await?;
@@ -634,5 +693,70 @@ mod tests {
             parse_best_drug_result(html).as_deref(),
             Some("AUGMENTIN F.C.TAB")
         );
+    }
+
+    #[test]
+    fn barcode_candidates_prefer_the_ean13_galinos_indexes() {
+        assert_eq!(
+            galinos_barcode_candidates("08006540718100"),
+            vec!["8006540718100".to_string(), "08006540718100".to_string()]
+        );
+        assert_eq!(
+            galinos_barcode_candidates("8006540718100"),
+            vec!["8006540718100".to_string()]
+        );
+        assert_eq!(
+            galinos_barcode_candidates("2802068202024"),
+            vec!["2802068202024".to_string()]
+        );
+        assert!(
+            galinos_barcode_candidates("010521200110208821910507508883351729073110602740")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_page_link_is_the_package_name() {
+        let html = r#"
+            <h1>Αναζήτηση</h1>
+            <p>Η αναζήτηση «<strong>5212001102088</strong>» επέστρεψε ένα αποτέλεσμα.</p>
+            <a href="/web/drugs/main/packages/26350">ZIRCOS F.C.TAB 10MG/TAB BTx30</a>
+        "#;
+        assert_eq!(
+            parse_best_drug_result(html).as_deref(),
+            Some("ZIRCOS F.C.TAB 10MG/TAB BTx30")
+        );
+        let package = r#"<h1>PANADOL EXTRA EF.TAB (500+65)MG/TAB BTx16(FOIST8x2)</h1>"#;
+        assert_eq!(
+            parse_package_h1(package).as_deref(),
+            Some("PANADOL EXTRA EF.TAB (500+65)MG/TAB BTx16(FOIST8x2)")
+        );
+    }
+
+    #[test]
+    #[ignore = "calls the live Galinos site"]
+    fn live_galinos_resolves_the_three_reported_codes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let cases = [
+                ("010800654071810021WEFF0BP6FA11728063010261197", "NEUROBION"),
+                ("2802068202024", "PANADOL EXTRA"),
+                ("010521200110208821910507508883351729073110602740", "ZIRCOS"),
+            ];
+            for (raw, needle) in cases {
+                let scan = crate::gs1::parse_scan(raw);
+                let name = lookup_drug_name(&scan.lookup_code).await;
+                let found = name.unwrap_or_default();
+                assert!(
+                    found.to_uppercase().contains(needle),
+                    "{raw} → {} lookup {} got {found:?}",
+                    scan.lookup_code,
+                    needle
+                );
+            }
+        });
     }
 }

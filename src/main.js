@@ -26,6 +26,7 @@ import {
   dosageFormLabel,
   formatScanClock,
   latestDrugId,
+  normalizeScanInput,
   openCardAfterScan,
   panelMaxHeight,
   sharedChipBudget,
@@ -37,6 +38,7 @@ import {
   excerptNeedsRicherSource,
   sideEffectBullets,
   sideEffectCountLabel,
+  traceabilityLine,
   visibleRecommendation,
 } from "./widget-logic.mjs";
 
@@ -131,7 +133,7 @@ const BAD_CREDENTIALS_MESSAGE = "Λάθος στοιχεία";
 const REPORT_EXAMPLE =
   "Σκάναρα το ίδιο κουτί δύο φορές και έβγαλε ότι το προϊόν δεν υπάρχει. Ο κωδικός στο κουτί φαίνεται σωστός.";
 
-/** @type {Array<{id:string,barcode:string,found:boolean,productName:string,activeIngredient:string,atcCode:string,sideEffects:string|null,sideEffectsStatus:string,manualEntry?:boolean,recommendation:string|null,errorMessage:string|null,status:string}>} */
+/** @type {Array<{id:string,barcode:string,found:boolean,productName:string,activeIngredient:string,atcCode:string,sideEffects:string|null,sideEffectsStatus:string,lot?:string,expiry?:string,serial?:string,manualEntry?:boolean,recommendation:string|null,errorMessage:string|null,status:string}>} */
 let scannedDrugs = [];
 let activeDrugId = null;
 let expandedDrugId = null;
@@ -1484,10 +1486,6 @@ function sanitizeBarcodeInput(rawValue) {
     .trim();
 }
 
-function mapGreekLayoutToDigits(value) {
-  return Array.from(value).map((char) => GREEK_LAYOUT_DIGIT_MAP[char] ?? char).join("");
-}
-
 const ASCII_TRIPLET_MIN_LEN = 101;
 const ASCII_TRIPLET_PRIMARY_RATIO = 0.5;
 const GS1_FNC1_ASCII_CODE = 29;
@@ -1530,31 +1528,10 @@ function decodeAsciiTripletScan(value) {
   return triplets.map((triplet) => String.fromCharCode(Number(triplet))).join("");
 }
 
-function looksLikeGs1DataMatrix(value) {
-  const compact = value.replace(/[\s()\u001d]/g, "");
-  return compact.length > 13 && compact.includes("01");
-}
-
-function extractGs1Gtin14(value) {
-  const compact = value.replace(/[\s()\u001d]/g, "");
-  let aiIndex = compact.indexOf("01");
-
-  while (aiIndex !== -1) {
-    const afterAi = compact.slice(aiIndex + 2);
-    const digitsOnly = afterAi.replace(/\D/g, "");
-    if (digitsOnly.length >= 14) {
-      return digitsOnly.slice(0, 14);
-    }
-    aiIndex = compact.indexOf("01", aiIndex + 2);
-  }
-
-  return "";
-}
-
 function normalizeBarcodeInput(rawValue) {
   const sanitized = sanitizeBarcodeInput(rawValue);
   if (!sanitized) {
-    return { ok: false, barcode: "", errorMessage: "Δεν λήφθηκαν δεδομένα barcode από το scanner.", debugInfo: "" };
+    return { ok: false, barcode: "", submit: "", errorMessage: "Δεν λήφθηκαν δεδομένα barcode από το scanner.", debugInfo: "" };
   }
 
   let working = sanitized;
@@ -1564,35 +1541,25 @@ function normalizeBarcodeInput(rawValue) {
     working = decoded;
   }
 
-  const hasLetters = /\p{L}/u.test(working);
-  const mapped = hasLetters ? mapGreekLayoutToDigits(working) : working;
-  const digitsOnly = mapped.replace(/\D/g, "");
-
-  if (looksLikeGs1DataMatrix(mapped)) {
-    const gtin14 = extractGs1Gtin14(mapped);
-    if (!/^\d{14}$/.test(gtin14)) {
-      return { ok: false, barcode: digitsOnly, errorMessage: INVALID_SCAN_FORMAT_MESSAGE, debugInfo: "gtin14 extraction failed" };
-    }
-    if (gtin14.startsWith("0280")) {
-      const eofCode13 = gtin14.slice(1);
-      if (/^280\d{10}$/.test(eofCode13)) {
-        return { ok: true, barcode: eofCode13 };
-      }
-    }
-    const internationalCode = gtin14.startsWith("0") ? gtin14.slice(1) : gtin14;
-    console.log(`[Scan] GS1 international GTIN: ${internationalCode}`);
-    return { ok: true, barcode: internationalCode };
+  const parsed = normalizeScanInput(working, GREEK_LAYOUT_DIGIT_MAP);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      barcode: parsed.barcode || "",
+      submit: "",
+      errorMessage: INVALID_SCAN_FORMAT_MESSAGE,
+      debugInfo: "unrecognized scan",
+    };
   }
-
-  if (/^\d{13}$/.test(digitsOnly)) {
-    return { ok: true, barcode: digitsOnly };
+  if (parsed.gtin14) {
+    console.log(
+      `[Scan] GS1 GTIN ${parsed.gtin14} → ${parsed.barcode}` +
+        (parsed.lot ? ` LOT ${parsed.lot}` : "") +
+        (parsed.expiry ? ` EXP ${parsed.expiry}` : "") +
+        (parsed.serial ? ` SN ${parsed.serial}` : ""),
+    );
   }
-
-  if (!/^\d+$/.test(digitsOnly) || digitsOnly.length < 8) {
-    return { ok: false, barcode: digitsOnly, errorMessage: INVALID_SCAN_FORMAT_MESSAGE, debugInfo: `digits=${digitsOnly.length}` };
-  }
-
-  return { ok: true, barcode: digitsOnly };
+  return parsed;
 }
 
 function isNetworkErrorMessage(text) {
@@ -1949,7 +1916,7 @@ async function startNewCustomer() {
   await collapseSidebar();
 }
 
-function createDrugEntry(lookupResult, barcode) {
+function createDrugEntry(lookupResult, barcode, trace = {}) {
   const excerpt = lookupResult.side_effects || null;
   const useful = Boolean(excerpt) && !excerptNeedsRicherSource(excerpt);
   return {
@@ -1959,6 +1926,9 @@ function createDrugEntry(lookupResult, barcode) {
     productName: lookupResult.product_name || "",
     activeIngredient: lookupResult.active_ingredient || "",
     atcCode: lookupResult.atc_code || "",
+    lot: trace.lot || "",
+    expiry: trace.expiry || "",
+    serial: trace.serial || "",
     sideEffects: useful ? excerpt : null,
     sideEffectsStatus: useful ? "done" : excerpt ? "loading" : "idle",
     sideEffectsFallback: useful ? null : excerpt,
@@ -1967,6 +1937,21 @@ function createDrugEntry(lookupResult, barcode) {
     errorMessage: null,
     status: "idle",
   };
+}
+
+function traceFrom(lookupResult, normalized) {
+  return {
+    lot: lookupResult?.lot || normalized?.lot || "",
+    expiry: lookupResult?.expiry || normalized?.expiry || "",
+    serial: lookupResult?.serial || normalized?.serial || "",
+  };
+}
+
+function applyTrace(drug, trace) {
+  if (!drug || !trace) return;
+  if (trace.lot) drug.lot = trace.lot;
+  if (trace.expiry) drug.expiry = trace.expiry;
+  if (trace.serial) drug.serial = trace.serial;
 }
 
 function highlightDrugRow(drugId) {
@@ -1998,6 +1983,14 @@ function drugMetaText(drug) {
     clock: formatScanClock(drug.scannedAt),
     index: count > 1 ? index : 0,
     count,
+  });
+}
+
+function drugTraceText(drug) {
+  return traceabilityLine({
+    expiry: drug?.expiry,
+    lot: drug?.lot,
+    serial: drug?.serial,
   });
 }
 
@@ -2231,7 +2224,12 @@ function createExpandedDrug(drug) {
   meta.textContent = drugMetaText(drug);
   if (!meta.textContent) meta.classList.add("is-hidden");
 
-  titles.append(btn, meta);
+  const trace = document.createElement("p");
+  trace.className = "drug-meta";
+  trace.textContent = drugTraceText(drug);
+  if (!trace.textContent) trace.classList.add("is-hidden");
+
+  titles.append(btn, meta, trace);
 
   const toggle = document.createElement("button");
   toggle.type = "button";
@@ -2502,7 +2500,7 @@ function applyCachedDrugClick(drug) {
   }
 }
 
-async function handleLookupResult(lookupResult, barcode) {
+async function handleLookupResult(lookupResult, barcode, trace = {}) {
   hideManualEntryRow();
 
   if (await noteApiAuthFailure(lookupResult.miss_reason, "")) {
@@ -2519,6 +2517,7 @@ async function handleLookupResult(lookupResult, barcode) {
 
   const existing = findDrugByBarcode(barcode);
   if (existing) {
+    applyTrace(existing, trace);
     userPinnedExpansion = true;
     expandedDrugId = existing.id;
     renderDrugList();
@@ -2533,7 +2532,7 @@ async function handleLookupResult(lookupResult, barcode) {
   }
 
   if (lookupResult.found) {
-    const drug = createDrugEntry(lookupResult, barcode);
+    const drug = createDrugEntry(lookupResult, barcode, trace);
     appendDrug(drug);
     if (!sidebarOpen) await openSidebar();
     else await resizeWindow("sidebar");
@@ -2807,21 +2806,25 @@ async function processBarcode(rawBarcode) {
     return;
   }
 
-  const barcode = normalized.barcode;
-  lastAcceptedBarcode = barcode;
-  updateOrbScanDisplay(rawBarcode, "ok", barcode);
-  console.log(`[Scan] Accepted: ${barcode}`);
+  const barcodeHint = normalized.barcode;
+  lastAcceptedBarcode = barcodeHint;
+  updateOrbScanDisplay(rawBarcode, "ok", barcodeHint);
+  console.log(`[Scan] Accepted: ${barcodeHint}`);
 
   lookupInFlight = true;
   try {
     setOrbState("thinking");
 
-    const lookupResult = await invoke("lookup_barcode", { barcode });
+    const lookupResult = await invoke("lookup_barcode", {
+      barcode: normalized.submit || rawBarcode,
+    });
     console.log("[Lookup] Result:", lookupResult);
     if (!lookupResult.found) {
       console.log("[Lookup] Miss reason:", lookupResult.miss_reason || "(none)");
     }
-    await handleLookupResult(lookupResult, barcode);
+    const barcode = lookupResult.normalized_barcode || barcodeHint;
+    lastAcceptedBarcode = barcode;
+    await handleLookupResult(lookupResult, barcode, traceFrom(lookupResult, normalized));
   } catch (err) {
     console.error("[Lookup] Exception:", err);
     await showScanError(String(err));
@@ -2870,6 +2873,13 @@ function setupPanelControls() {
   manualNameInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
+      const value = manualNameInput.value;
+      const parsed = normalizeBarcodeInput(value);
+      if (parsed.ok) {
+        manualNameInput.value = "";
+        processBarcode(parsed.submit || value);
+        return;
+      }
       const drug = addManualDrugFromInput();
       if (drug) {
         resizeWindow("sidebar").then(() => requestRecommendation(drug.id));
