@@ -1,5 +1,11 @@
 # Progress
 
+## 2026-12-07 — Release 0.3.1
+
+- Squash-merged PR #20 onto `master` (`bf21c46`).
+- Version `0.3.1` is set in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (the `pharmabuddy-tauri` package only), `package.json`, and `package-lock.json`.
+- The release workflow on `master` tags `v0.3.1` and publishes the Windows NSIS installer, `pharmaBuddy_x64-setup.exe`, and `latest.json`. No Supabase change.
+
 ## 2026-12-07 — Scanned medicines resolve on Galinos (KLH5)
 
 - A Zebra DS22xx wedge scan was reaching Galinos as either the raw GS1 element string or a GTIN-14 with a leading zero. Galinos indexes the EAN-13 and the Greek 13-digit `280…` barcode. It does not index the raw element string or `0800…` / `0521…`.
